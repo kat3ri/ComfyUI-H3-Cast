@@ -1,0 +1,443 @@
+"""H3 Cast — save/load character assets and compose them into MiniMax H3 reference
+conditioning, without the Plan v2 machinery.
+
+Two nodes:
+
+  H3CastMember      Create / Load / Update a persistent character asset: up to 9
+                    view images + a voice clip + a text description, stored as a
+                    plain folder (manifest.json + images/ + audio/). The on-disk
+                    format is manifest-compatible with ComfyUI-MiniMax-H3-Guide's
+                    Reference Sheets (schema_version 1, same root), so sheets made
+                    with either pack load in both.
+
+  H3CastToVideo     Take up to 3 cast members (+ optional scene images, e.g. room
+                    renders), fan every view/voice into MiniMaxH3ReferenceToVideo's
+                    native ref pathway with correct <Picture i>/<Audio j> tag
+                    numbering, auto-write the character-intro prompt prefix, and
+                    return the native conditioning + latent. The user prompt just
+                    refers to characters by name.
+
+Storage root: <comfy user dir>/default/minimax_h3/reference_sheets/
+(override with MINIMAX_H3_REFERENCE_SHEETS_DIR, same env var the Guide pack uses).
+"""
+
+import hashlib
+import json
+import math
+import os
+import re
+import uuid
+from pathlib import Path
+
+import torch
+
+import comfy.utils
+import folder_paths
+
+SCHEMA_VERSION = 1
+MEMBER_VERSION = 1
+NO_SAVED = "(no saved cast members)"
+MAX_IMAGES = 9   # H3 ref_images slot cap
+MAX_AUDIO = 3    # H3 ref_audios slot cap
+
+
+# ---------------------------------------------------------------- storage
+
+def _root() -> Path:
+    override = os.environ.get("MINIMAX_H3_REFERENCE_SHEETS_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path(folder_paths.get_user_directory()).resolve() / "default" / "minimax_h3" / "reference_sheets"
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _slug(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+    return s or "member"
+
+
+def _read_manifest(sheet_dir: Path) -> dict:
+    with (sheet_dir / "manifest.json").open("r", encoding="utf-8") as f:
+        m = json.load(f)
+    if not isinstance(m, dict) or m.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError(f"Unsupported manifest at {sheet_dir}")
+    if not isinstance(m.get("assets"), list):
+        raise ValueError(f"Manifest has no assets: {sheet_dir}")
+    return m
+
+
+def _records() -> list:
+    root = _root()
+    if not root.is_dir():
+        return []
+    out = []
+    for mp in sorted(root.glob("*/manifest.json")):
+        try:
+            m = _read_manifest(mp.parent)
+        except (ValueError, OSError, json.JSONDecodeError):
+            continue
+        out.append({"option": f"{m['name']} [{str(m['id'])[:8]}]", "dir": mp.parent, "manifest": m})
+    return sorted(out, key=lambda r: r["option"].casefold())
+
+
+def _options() -> list:
+    return [r["option"] for r in _records()] or [NO_SAVED]
+
+
+def _find(selection: str) -> dict:
+    for r in _records():
+        if selection in (r["option"], r["dir"].name, str(r["manifest"]["id"])):
+            return r
+    raise ValueError(f"Saved cast member not found: {selection!r}")
+
+
+def _write_manifest(sheet_dir: Path, manifest: dict):
+    tmp = sheet_dir / "manifest.json.tmp"
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    os.replace(tmp, sheet_dir / "manifest.json")
+
+
+def _save_image(sheet_dir: Path, image, index: int) -> dict:
+    """image: [1,H,W,C] float 0-1 -> images/view_<n>.png; returns a manifest asset."""
+    from PIL import Image as PILImage
+    import numpy as np
+
+    (sheet_dir / "images").mkdir(parents=True, exist_ok=True)
+    arr = (image[0].clamp(0, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
+    name = f"images/view_{index}.png"
+    path = sheet_dir / name
+    PILImage.fromarray(arr).save(path)
+    return {"key": f"image-{index}", "kind": "image", "file": name, "description": "",
+            "suggested_role": "", "group_key": "main", "source_name": "", "sha256": _sha256(path)}
+
+
+def _save_audio(sheet_dir: Path, audio: dict, index: int) -> dict:
+    # stdlib 16-bit PCM WAV writer -- this venv's torchaudio.save delegates to
+    # torchcodec, which is not installed, and a stdlib path has no deps to break
+    import wave
+
+    (sheet_dir / "audio").mkdir(parents=True, exist_ok=True)
+    name = f"audio/voice_{index}.wav"
+    path = sheet_dir / name
+    wav = audio["waveform"][0].cpu().clamp(-1.0, 1.0)  # [C, S]
+    pcm = (wav * 32767.0).round().to(torch.int16).transpose(0, 1).contiguous()  # [S, C]
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(pcm.shape[1])
+        f.setsampwidth(2)
+        f.setframerate(int(audio["sample_rate"]))
+        f.writeframes(pcm.numpy().tobytes())
+    return {"key": f"audio-{index}", "kind": "audio", "file": name, "description": "",
+            "suggested_role": "", "group_key": "main", "source_name": "", "sha256": _sha256(path)}
+
+
+def _load_image(path: Path):
+    from PIL import Image as PILImage, ImageOps
+    import numpy as np
+
+    with PILImage.open(path) as im:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        arr = np.asarray(im, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr).unsqueeze(0)
+
+
+def _load_audio(path: Path) -> dict:
+    import wave
+
+    if path.suffix.casefold() == ".wav":
+        import numpy as np
+        with wave.open(str(path), "rb") as f:
+            ch, sw, sr = f.getnchannels(), f.getsampwidth(), f.getframerate()
+            raw = f.readframes(f.getnframes())
+        if sw == 2:
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        elif sw == 4:
+            samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+        elif sw == 1:
+            samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width: {sw} bytes")
+        wav_t = torch.from_numpy(samples.reshape(-1, ch).T.copy())
+        return {"waveform": wav_t.unsqueeze(0), "sample_rate": int(sr)}
+    # non-WAV audio saved by other packs into the same sheet format
+    from comfy_extras.nodes_audio import load as comfy_load_audio
+    waveform, sr = comfy_load_audio(str(path))
+    return {"waveform": waveform.unsqueeze(0), "sample_rate": int(sr)}
+
+
+def _trim_voice(audio: dict, start_s: float, dur_s: float) -> dict:
+    """Non-destructive trim clamped to H3's audio-reference budget (2-15s)."""
+    if dur_s <= 0:
+        return audio
+    dur_s = max(2.0, min(15.0, float(dur_s)))
+    sr = int(audio["sample_rate"])
+    wav = audio["waveform"]
+    n = wav.shape[-1]
+    a = min(max(0, round(float(start_s) * sr)), max(0, n - 1))
+    b = min(n, a + round(dur_s * sr))
+    if a == 0 and b == n:
+        return audio
+    return {"waveform": wav[..., a:b].clone(), "sample_rate": sr}
+
+
+def _member_hash():
+    root = _root()
+    if not root.is_dir():
+        return "empty"
+    h = hashlib.sha256()
+    for mp in sorted(root.glob("*/manifest.json")):
+        h.update(mp.parent.name.encode())
+        h.update(str(mp.stat().st_mtime_ns).encode())
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- nodes
+
+class H3CastMember:
+    """Create/Load/Update one persistent character: views + voice + description."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "operation": (["Load", "Create", "Update"], {"default": "Load"}),
+                "saved_member": (_options(),),
+                "name": ("STRING", {"default": ""}),
+                "description": ("STRING", {"multiline": True, "default": "",
+                                           "tooltip": "Character description used verbatim in the auto-written prompt intro -- appearance, wardrobe, personality."}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",), "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",), "image_4": ("IMAGE",),
+                "voice": ("AUDIO", {"tooltip": "Voice sample saved with the character (used as an <Audio j> reference at compose time)"}),
+                "voice_start_seconds": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 3600.0, "step": 0.1}),
+                "voice_duration_seconds": ("FLOAT", {"default": 10.0, "min": 2.0, "max": 15.0, "step": 0.5,
+                                                     "tooltip": "H3 audio references are budgeted at 15s max"}),
+                "confirm_update": ("BOOLEAN", {"default": False,
+                                               "tooltip": "Safety latch: Update appends connected media to the saved member only when this is on"}),
+            },
+        }
+
+    RETURN_TYPES = ("H3_CAST_MEMBER", "IMAGE", "STRING")
+    RETURN_NAMES = ("cast_member", "views", "report")
+    FUNCTION = "run"
+    CATEGORY = "MiniMax H3/cast"
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return _member_hash()
+
+    def run(self, operation, saved_member, name, description,
+            image_1=None, image_2=None, image_3=None, image_4=None,
+            voice=None, voice_start_seconds=0.0, voice_duration_seconds=10.0,
+            confirm_update=False):
+        connected = [i for i in (image_1, image_2, image_3, image_4) if i is not None]
+
+        if operation == "Create":
+            if not name.strip():
+                raise ValueError("Create needs a character name.")
+            if not connected:
+                raise ValueError("Create needs at least one view image connected.")
+            member_id = str(uuid.uuid4())
+            sheet_dir = _root() / f"{_slug(name)}--{member_id[:8]}"
+            sheet_dir.mkdir(parents=True, exist_ok=False)
+            assets = [_save_image(sheet_dir, img, i + 1) for i, img in enumerate(connected)]
+            if voice is not None:
+                assets.append(_save_audio(sheet_dir, _trim_voice(voice, voice_start_seconds,
+                                                                 voice_duration_seconds), 1))
+            _write_manifest(sheet_dir, {
+                "schema_version": SCHEMA_VERSION, "id": member_id, "name": name.strip(),
+                "description": description.strip(), "tags": [], "assets": assets,
+            })
+            manifest = _read_manifest(sheet_dir)
+            report = f"Created '{name.strip()}' ({len(connected)} views"
+            report += ", voice)" if voice is not None else ")"
+        elif operation == "Update":
+            rec = _find(saved_member)
+            sheet_dir, manifest = rec["dir"], rec["manifest"]
+            if not confirm_update:
+                raise ValueError("Update is a write -- switch confirm_update on to append the connected media.")
+            imgs_have = sum(1 for a in manifest["assets"] if a["kind"] == "image")
+            auds_have = sum(1 for a in manifest["assets"] if a["kind"] == "audio")
+            if imgs_have + len(connected) > MAX_IMAGES:
+                raise ValueError(f"Member already has {imgs_have} views; cap is {MAX_IMAGES}.")
+            for i, img in enumerate(connected):
+                manifest["assets"].append(_save_image(sheet_dir, img, imgs_have + i + 1))
+            if voice is not None:
+                if auds_have >= MAX_AUDIO:
+                    raise ValueError(f"Member already has {auds_have} audio clips; cap is {MAX_AUDIO}.")
+                manifest["assets"].append(_save_audio(sheet_dir, _trim_voice(
+                    voice, voice_start_seconds, voice_duration_seconds), auds_have + 1))
+            if description.strip():
+                manifest["description"] = description.strip()
+            _write_manifest(sheet_dir, manifest)
+            report = f"Updated '{manifest['name']}' (+{len(connected)} views" + \
+                     (", +voice)" if voice is not None else ")")
+        else:  # Load
+            rec = _find(saved_member)
+            sheet_dir, manifest = rec["dir"], rec["manifest"]
+            report = f"Loaded '{manifest['name']}'"
+
+        images, voice_out = [], None
+        for a in manifest["assets"]:
+            p = sheet_dir / a["file"]
+            if a["kind"] == "image" and len(images) < MAX_IMAGES:
+                images.append(_load_image(p))
+            elif a["kind"] == "audio" and voice_out is None:
+                voice_out = _load_audio(p)
+        if voice_out is not None and operation == "Load":
+            voice_out = _trim_voice(voice_out, voice_start_seconds, voice_duration_seconds)
+        if not images:
+            raise ValueError(f"'{manifest['name']}' has no view images on disk.")
+
+        member = {"version": MEMBER_VERSION, "name": manifest["name"],
+                  "description": manifest.get("description", ""),
+                  "images": images, "voice": voice_out}
+
+        # preview batch: resize everything to the first view's canvas
+        h, w = images[0].shape[1], images[0].shape[2]
+        preview = torch.cat([
+            img if (img.shape[1], img.shape[2]) == (h, w)
+            else comfy.utils.common_upscale(img.movedim(-1, 1), w, h, "lanczos", "center").movedim(1, -1)
+            for img in images
+        ])
+        report += f" -- {len(images)} views" + (", voice loaded" if voice_out is not None else ", no voice")
+        return (member, preview, report)
+
+
+class H3CastToVideo:
+    """Compose cast members (+ scene refs) into native MiniMax H3 ref conditioning."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "clip": ("CLIP",),
+                "vae": ("VAE",),
+                "prompt": ("STRING", {"multiline": True, "dynamicPrompts": True,
+                                      "tooltip": "Refer to characters by NAME -- the <Picture i>/<Audio j> intro lines are written for you (see final_prompt output)"}),
+                "width": ("INT", {"default": 1344, "min": 32, "max": 8192, "step": 32}),
+                "height": ("INT", {"default": 768, "min": 32, "max": 8192, "step": 32}),
+                "length": ("INT", {"default": 124, "min": 5, "max": 3600, "step": 17}),
+                "max_views_per_member": ("INT", {"default": 3, "min": 1, "max": 9,
+                                                 "tooltip": "Views taken per cast member, in saved order. 9 total image slots are shared by all members + scene images."}),
+                "auto_intro": ("BOOLEAN", {"default": True,
+                                           "tooltip": "Write the '<Picture 1>, <Picture 2>: Name -- description' intro lines automatically"}),
+            },
+            "optional": {
+                "audio_vae": ("VAE",),
+                "cast_1": ("H3_CAST_MEMBER",),
+                "cast_2": ("H3_CAST_MEMBER",),
+                "cast_3": ("H3_CAST_MEMBER",),
+                "scene_images": ("IMAGE", {"tooltip": "Extra reference images of the location/scene (e.g. room renders); batch = one ref slot per frame"}),
+                "include_voices": ("BOOLEAN", {"default": True}),
+                "ref_image_size": (["match", "max"], {"default": "match"}),
+                "ref_spacing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 50.0, "step": 0.5}),
+                "ref_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "ref_decay": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "ref_ramp": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 50.0, "step": 0.5}),
+                "temporal_stretch": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 100.0, "step": 0.5}),
+            },
+        }
+
+    RETURN_TYPES = ("CONDITIONING", "LATENT", "STRING", "STRING")
+    RETURN_NAMES = ("positive", "latent", "final_prompt", "report")
+    FUNCTION = "run"
+    CATEGORY = "MiniMax H3/cast"
+
+    def run(self, clip, vae, prompt, width, height, length, max_views_per_member, auto_intro,
+            audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_images=None,
+            include_voices=True, ref_image_size="match", ref_spacing=1.0, ref_strength=1.0,
+            ref_decay=0.0, ref_ramp=0.0, temporal_stretch=1.0):
+        members = [m for m in (cast_1, cast_2, cast_3) if m is not None]
+        if not members and scene_images is None:
+            raise ValueError("Connect at least one cast member or scene_images.")
+        for m in members:
+            if not isinstance(m, dict) or m.get("version") != MEMBER_VERSION:
+                raise ValueError("cast inputs must come from an H3 Cast Member node.")
+
+        ref_images, ref_audios = {}, {}
+        intro, notes = [], []
+        pic = 0  # <Picture i> counter (no keyframes in this node, so 1-based from our refs)
+        aud = 0  # <Audio j> counter (no ref videos here, so voices number from 1)
+
+        for m in members:
+            views = m["images"][:max_views_per_member]
+            dropped = len(m["images"]) - len(views)
+            room = MAX_IMAGES - len(ref_images)
+            if len(views) > room:
+                dropped += len(views) - room
+                views = views[:room]
+            if not views:
+                notes.append(f"{m['name']}: no image slots left, member skipped entirely")
+                continue
+            tags = []
+            for v in views:
+                pic += 1
+                ref_images[f"ref_image_{pic}"] = v
+                tags.append(f"<Picture {pic}>")
+            line = f"{', '.join(tags)}: {m['name']}"
+            if m.get("description"):
+                line += f" -- {m['description']}"
+            if include_voices and m.get("voice") is not None:
+                if len(ref_audios) < MAX_AUDIO:
+                    aud += 1
+                    ref_audios[f"ref_audio_{aud}"] = m["voice"]
+                    line += f" <Audio {aud}> is {m['name']}'s voice."
+                else:
+                    notes.append(f"{m['name']}: voice dropped, all {MAX_AUDIO} audio slots taken")
+            intro.append(line)
+            if dropped:
+                notes.append(f"{m['name']}: {dropped} view(s) dropped (max_views_per_member / 9-slot cap)")
+
+        if scene_images is not None:
+            scene_tags = []
+            for i in range(scene_images.shape[0]):
+                if len(ref_images) >= MAX_IMAGES:
+                    notes.append(f"scene_images: {scene_images.shape[0] - i} frame(s) dropped, 9-slot cap")
+                    break
+                pic += 1
+                ref_images[f"ref_image_{pic}"] = scene_images[i:i + 1]
+                scene_tags.append(f"<Picture {pic}>")
+            if scene_tags:
+                intro.append(f"{', '.join(scene_tags)}: the location where this scene takes place.")
+
+        if ref_audios and audio_vae is None:
+            raise ValueError("Cast voices are connected -- plug the MiniMax H3 audio VAE into audio_vae "
+                             "(or switch include_voices off).")
+
+        final_prompt = ("\n".join(intro) + "\n\n" + prompt) if (auto_intro and intro) else prompt
+
+        import comfy_extras.nodes_minimax_h3 as native
+        result = native.MiniMaxH3ReferenceToVideo.execute(
+            clip=clip, vae=vae, audio_vae=audio_vae, prompt=final_prompt,
+            width=width, height=height, length=length,
+            temporal_stretch=temporal_stretch,
+            ref_image_size=ref_image_size, ref_spacing=ref_spacing, ref_strength=ref_strength,
+            ref_decay=ref_decay, ref_ramp=ref_ramp,
+            ref_images=ref_images or None, ref_audios=ref_audios or None,
+        )
+        values = getattr(result, "result", result)
+        conditioning, latent = values[0], values[1]
+
+        report = f"{len(ref_images)}/{MAX_IMAGES} image slots, {len(ref_audios)}/{MAX_AUDIO} audio slots"
+        if notes:
+            report += "\n" + "\n".join(notes)
+        return (conditioning, latent, final_prompt, report)
+
+
+NODE_CLASS_MAPPINGS = {
+    "H3CastMember": H3CastMember,
+    "H3CastToVideo": H3CastToVideo,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3CastMember": "H3 Cast Member (Save/Load)",
+    "H3CastToVideo": "MiniMax H3 Cast to Video",
+}
