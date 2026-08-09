@@ -415,8 +415,9 @@ class H3CastToVideo:
 
         final_prompt = ("\n".join(intro) + "\n\n" + prompt) if (auto_intro and intro) else prompt
 
+        import inspect
         import comfy_extras.nodes_minimax_h3 as native
-        result = native.MiniMaxH3ReferenceToVideo.execute(
+        kwargs = dict(
             clip=clip, vae=vae, audio_vae=audio_vae, prompt=final_prompt,
             width=width, height=height, length=length,
             temporal_stretch=temporal_stretch,
@@ -424,6 +425,16 @@ class H3CastToVideo:
             ref_decay=ref_decay, ref_ramp=ref_ramp,
             ref_images=ref_images or None, ref_audios=ref_audios or None,
         )
+        # stay usable on ComfyUI builds whose native node predates some knobs
+        # (e.g. temporal_stretch exists only on the kat3ri fork): drop unknown
+        # kwargs rather than TypeError-ing, and say so in the report
+        supported = set(inspect.signature(native.MiniMaxH3ReferenceToVideo.execute).parameters)
+        dropped = [k for k in kwargs if k not in supported]
+        for k in dropped:
+            if kwargs[k] not in (None, 1.0, 0.0):
+                notes.append(f"{k} not supported by this ComfyUI's H3 nodes -- ignored")
+            kwargs.pop(k)
+        result = native.MiniMaxH3ReferenceToVideo.execute(**kwargs)
         values = getattr(result, "result", result)
         conditioning, latent = values[0], values[1]
 
