@@ -337,6 +337,8 @@ class H3CastToVideo:
                 "cast_2": ("H3_CAST_MEMBER",),
                 "cast_3": ("H3_CAST_MEMBER",),
                 "scene_images": ("IMAGE", {"tooltip": "Extra reference images of the location/scene (e.g. room renders); batch = one ref slot per frame"}),
+                "scene_description": ("STRING", {"multiline": True, "default": "",
+                                                  "tooltip": "What's actually in scene_images -- used verbatim in the intro line instead of the generic 'the location where this scene takes place.' placeholder. Concrete detail here (like Plan v2's Image Reference description) is what actually anchors the model to the background; leave blank only if you want the old generic behavior."}),
                 "include_voices": ("BOOLEAN", {"default": True}),
                 "ref_image_size": (["match", "max"], {"default": "match"}),
                 "ref_spacing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 50.0, "step": 0.5}),
@@ -354,8 +356,8 @@ class H3CastToVideo:
 
     def run(self, clip, vae, prompt, width, height, length, max_views_per_member, auto_intro,
             audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_images=None,
-            include_voices=True, ref_image_size="match", ref_spacing=1.0, ref_strength=1.0,
-            ref_decay=0.0, ref_ramp=0.0, temporal_stretch=1.0):
+            scene_description="", include_voices=True, ref_image_size="match", ref_spacing=1.0,
+            ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0, temporal_stretch=1.0):
         members = [m for m in (cast_1, cast_2, cast_3) if m is not None]
         if not members and scene_images is None:
             raise ValueError("Connect at least one cast member or scene_images.")
@@ -407,7 +409,8 @@ class H3CastToVideo:
                 ref_images[f"ref_image_{pic}"] = scene_images[i:i + 1]
                 scene_tags.append(f"<Picture {pic}>")
             if scene_tags:
-                intro.append(f"{', '.join(scene_tags)}: the location where this scene takes place.")
+                desc = scene_description.strip() if scene_description.strip() else "the location where this scene takes place."
+                intro.append(f"{', '.join(scene_tags)}: {desc}")
 
         if ref_audios and audio_vae is None:
             raise ValueError("Cast voices are connected -- plug the MiniMax H3 audio VAE into audio_vae "
