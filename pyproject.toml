@@ -1,6 +1,6 @@
 [project]
 name = "h3-cast"
-description = ""
+description = "Allows the creation and saving of resuable character assets for Minimax H3 in ComfyUI"
 version = "1.0.0"
 license = "MIT"
 
@@ -28,7 +28,7 @@ Documentation = "https://github.com/kat3ri/ComfyUI-H3-Cast/wiki"
 "Bug Tracker" = "https://github.com/kat3ri/ComfyUI-H3-Cast/issues"
 
 [tool.comfy]
-PublisherId = ""
+PublisherId = "kayte0342"
 DisplayName = "ComfyUI-H3-Cast"
 Icon = ""
 includes = []
