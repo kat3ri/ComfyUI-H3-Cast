@@ -51,6 +51,41 @@ Slot budgeting: 9 image slots are shared by all members and scene images
 (`max_views_per_member` controls the split); anything dropped is listed in the
 report rather than silently ignored.
 
+### MiniMax H3 Cast to Video (Extend)
+
+Same idea as **Cast to Video** above, but for *continuing* a prior clip
+instead of a fresh generation: wraps `MiniMaxH3VideoExtend` instead of
+`MiniMaxH3ReferenceToVideo`, since VideoExtend takes a `context_latent` +
+raw `ref_images` directly rather than doing a fresh generation, so
+`MiniMaxH3ReferenceToVideo`-based `H3CastToVideo` doesn't apply to
+continuations at all.
+
+- Same cast-member / `scene_images` / `scene_description` composition as
+  above, plus the continuation-specific inputs (`context_latent`,
+  `context_frames`, `pin_last_frame`, `first_frame`, etc.) mirroring
+  `MiniMaxH3VideoExtend`'s own.
+- **Dependent pack**: `MiniMaxH3VideoExtend` isn't part of stock/public
+  MiniMax H3 support -- only
+  [kat3ri/ComfyUI](https://github.com/kat3ri/ComfyUI)'s
+  `feat/minimax-h3-video-extend` branch has it natively. On any other
+  ComfyUI, install
+  [ComfyUI-MiniMax-H3-Extend](https://github.com/kat3ri/ComfyUI-MiniMax-H3-Extend)
+  alongside this pack -- it backports the continuation mechanism (see its own
+  README for exactly what's ported vs. what's fork-only, and its
+  verification status). Without either the fork or that pack, this node
+  fails with a clear error naming what's missing, rather than a bare
+  `AttributeError`.
+
+### H3 Cast Encode AV (Vendored)
+
+`vae`-encodes video frames (+ optional audio) into the AV latent
+`context_latent` needs, for feeding an externally-loaded prior clip (e.g.
+`VHS_LoadVideo`) into **Cast to Video (Extend)**. Vendored from the fork's
+native `MiniMaxH3EncodeAV` node, since that one isn't part of stock/public
+support either -- unlike `MiniMaxH3VideoExtend`, this one *is* self-contained
+here (no dependent pack needed), so the continuation path's asset-loading
+half works standalone even before installing the Extend pack above.
+
 ## Install
 
 ```bash
@@ -61,7 +96,11 @@ git clone https://github.com/kat3ri/ComfyUI-H3-Cast
 
 Requires a ComfyUI build with the native MiniMax H3 nodes
 (`comfy_extras/nodes_minimax_h3.py`). No additional Python dependencies —
-audio I/O is stdlib WAV.
+audio I/O is stdlib WAV. **Cast to Video (Extend)** additionally needs either
+[kat3ri/ComfyUI](https://github.com/kat3ri/ComfyUI)'s
+`feat/minimax-h3-video-extend` branch, or
+[ComfyUI-MiniMax-H3-Extend](https://github.com/kat3ri/ComfyUI-MiniMax-H3-Extend)
+installed alongside this pack — see that node's section above.
 
 ## Minimal wiring
 
