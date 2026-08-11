@@ -1,21 +1,36 @@
 """H3 Cast — save/load character assets and compose them into MiniMax H3 reference
 conditioning, without the Plan v2 machinery.
 
-Two nodes:
+Four nodes:
 
-  H3CastMember      Create / Load / Update a persistent character asset: up to 9
-                    view images + a voice clip + a text description, stored as a
-                    plain folder (manifest.json + images/ + audio/). The on-disk
-                    format is manifest-compatible with ComfyUI-MiniMax-H3-Guide's
-                    Reference Sheets (schema_version 1, same root), so sheets made
-                    with either pack load in both.
+  H3CastMember       Create / Load / Update a persistent character asset: up to 9
+                     view images + a voice clip + a text description, stored as a
+                     plain folder (manifest.json + images/ + audio/). The on-disk
+                     format is manifest-compatible with ComfyUI-MiniMax-H3-Guide's
+                     Reference Sheets (schema_version 1, same root), so sheets made
+                     with either pack load in both.
 
-  H3CastToVideo     Take up to 3 cast members (+ optional scene images, e.g. room
-                    renders), fan every view/voice into MiniMaxH3ReferenceToVideo's
-                    native ref pathway with correct <Picture i>/<Audio j> tag
-                    numbering, auto-write the character-intro prompt prefix, and
-                    return the native conditioning + latent. The user prompt just
-                    refers to characters by name.
+  H3CastToVideo      Take up to 3 cast members (+ optional scene images, e.g. room
+                     renders), fan every view/voice into MiniMaxH3ReferenceToVideo's
+                     native ref pathway with correct <Picture i>/<Audio j> tag
+                     numbering, auto-write the character-intro prompt prefix, and
+                     return the native conditioning + latent. The user prompt just
+                     refers to characters by name.
+
+  H3CastToVideoExtend  Same idea as H3CastToVideo, but for continuing a prior
+                     clip: wraps MiniMaxH3VideoExtend instead of
+                     MiniMaxH3ReferenceToVideo, since VideoExtend takes raw
+                     ref_images/context directly and has no cast-aware
+                     equivalent of its own. Added 2026-08-11.
+
+  H3CastEncodeAV     VAE-encode video frames (+ optional audio) into the AV
+                     latent H3CastToVideoExtend's context_latent input needs.
+                     Vendored from the kat3ri/ComfyUI fork's native
+                     MiniMaxH3EncodeAV (2026-08-11) rather than depended on as
+                     an external node -- that native node isn't part of
+                     stock/public MiniMax H3 support, only that one fork, so
+                     without vendoring it the extend path wouldn't work
+                     standalone on a different ComfyUI install.
 
 Storage root: <comfy user dir>/default/minimax_h3/reference_sheets/
 (override with MINIMAX_H3_REFERENCE_SHEETS_DIR, same env var the Guide pack uses).
@@ -30,7 +45,9 @@ import uuid
 from pathlib import Path
 
 import torch
+import torchaudio
 
+import comfy.nested_tensor
 import comfy.utils
 import folder_paths
 
@@ -255,6 +272,18 @@ def _build_cast_refs(members, scene_images, scene_description, max_views_per_mem
             intro.append(f"{', '.join(scene_tags)}: {desc}")
 
     return ref_images, ref_audios, intro, notes
+
+
+def _encode_ref_audio_for_context(audio_vae, audio):
+    """Vendored from the native nodes_minimax_h3.py's module-level
+    _encode_ref_audio -- see H3CastEncodeAV's docstring for why."""
+    waveform = audio["waveform"]  # [B, C, L]
+    sr = audio["sample_rate"]
+    vae_sr = getattr(audio_vae, "audio_sample_rate", 32000)
+    if sr != vae_sr:
+        waveform = torchaudio.functional.resample(waveform, sr, vae_sr)
+    z = audio_vae.encode(waveform[:1].movedim(1, -1))  # [1, 32, 2, T]
+    return z, z.shape[-1]
 
 
 # ---------------------------------------------------------------- nodes
@@ -568,13 +597,53 @@ class H3CastToVideoExtend:
         return (conditioning, latent, final_prompt, report)
 
 
+class H3CastEncodeAV:
+    """VAE-encode video frames (+ optional audio) into a MiniMax H3 AV latent
+    (NestedTensor pair) -- feeds H3CastToVideoExtend's context_latent input
+    from externally-sourced footage (e.g. VHS_LoadVideo). Vendored from the
+    native MiniMaxH3EncodeAV node (2026-08-11, kat3ri/ComfyUI's
+    comfy_extras/nodes_minimax_h3.py) rather than depended on as an external
+    node -- that native node isn't part of stock/public MiniMax H3 support,
+    only that one fork, so the continuation path needs its own copy to work
+    standalone on any ComfyUI with the stock MiniMax H3 nodes installed."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vae": ("VAE",),
+                "images": ("IMAGE", {"tooltip": "Video frames at 24 fps"}),
+            },
+            "optional": {
+                "audio_vae": ("VAE",),
+                "audio": ("AUDIO",),
+            },
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "run"
+    CATEGORY = "MiniMax H3/cast"
+    DESCRIPTION = "VAE-encode video frames (+ optional audio) into a MiniMax H3 AV latent (NestedTensor pair)."
+
+    def run(self, vae, images, audio_vae=None, audio=None):
+        video_z = vae.encode(images[..., :3])
+        if audio is None:
+            return ({"samples": video_z},)
+        if audio_vae is None:
+            raise ValueError("audio_vae is required when audio is supplied")
+        audio_z, _ = _encode_ref_audio_for_context(audio_vae, audio)
+        return ({"samples": comfy.nested_tensor.NestedTensor((video_z, audio_z))},)
+
+
 NODE_CLASS_MAPPINGS = {
     "H3CastMember": H3CastMember,
     "H3CastToVideo": H3CastToVideo,
     "H3CastToVideoExtend": H3CastToVideoExtend,
+    "H3CastEncodeAV": H3CastEncodeAV,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3CastMember": "H3 Cast Member (Save/Load)",
     "H3CastToVideo": "MiniMax H3 Cast to Video",
     "H3CastToVideoExtend": "MiniMax H3 Cast to Video (Extend)",
+    "H3CastEncodeAV": "H3 Cast Encode AV (Vendored)",
 }
