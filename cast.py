@@ -198,6 +198,65 @@ def _member_hash():
     return h.hexdigest()
 
 
+def _build_cast_refs(members, scene_images, scene_description, max_views_per_member,
+                      include_voices, audio_vae):
+    """Shared by H3CastToVideo and H3CastToVideoExtend: fan cast members'
+    views/voices + scene_images into ref_image_N/ref_audio_N dicts with
+    matching <Picture i>/<Audio j> intro lines, cast members first then scene
+    (both callers' downstream ref_images ordering must match this, since the
+    intro text is generated here but the ref dict is consumed elsewhere).
+    Returns (ref_images, ref_audios, intro_lines, notes)."""
+
+    ref_images, ref_audios = {}, {}
+    intro, notes = [], []
+    pic = 0  # <Picture i> counter (no keyframes in this node, so 1-based from our refs)
+    aud = 0  # <Audio j> counter (no ref videos here, so voices number from 1)
+
+    for m in members:
+        views = m["images"][:max_views_per_member]
+        dropped = len(m["images"]) - len(views)
+        room = MAX_IMAGES - len(ref_images)
+        if len(views) > room:
+            dropped += len(views) - room
+            views = views[:room]
+        if not views:
+            notes.append(f"{m['name']}: no image slots left, member skipped entirely")
+            continue
+        tags = []
+        for v in views:
+            pic += 1
+            ref_images[f"ref_image_{pic}"] = v
+            tags.append(f"<Picture {pic}>")
+        line = f"{', '.join(tags)}: {m['name']}"
+        if m.get("description"):
+            line += f" -- {m['description']}"
+        if include_voices and m.get("voice") is not None:
+            if len(ref_audios) < MAX_AUDIO:
+                aud += 1
+                ref_audios[f"ref_audio_{aud}"] = m["voice"]
+                line += f" <Audio {aud}> is {m['name']}'s voice."
+            else:
+                notes.append(f"{m['name']}: voice dropped, all {MAX_AUDIO} audio slots taken")
+        intro.append(line)
+        if dropped:
+            notes.append(f"{m['name']}: {dropped} view(s) dropped (max_views_per_member / 9-slot cap)")
+
+    if scene_images is not None:
+        scene_tags = []
+        for i in range(scene_images.shape[0]):
+            if len(ref_images) >= MAX_IMAGES:
+                notes.append(f"scene_images: {scene_images.shape[0] - i} frame(s) dropped, 9-slot cap")
+                break
+            pic += 1
+            ref_images[f"ref_image_{pic}"] = scene_images[i:i + 1]
+            scene_tags.append(f"<Picture {pic}>")
+        if scene_tags:
+            desc = scene_description.strip() if scene_description.strip() else "the location where this scene takes place."
+            intro.append(f"{', '.join(scene_tags)}: {desc}")
+
+    return ref_images, ref_audios, intro, notes
+
+
 # ---------------------------------------------------------------- nodes
 
 class H3CastMember:
@@ -365,52 +424,8 @@ class H3CastToVideo:
             if not isinstance(m, dict) or m.get("version") != MEMBER_VERSION:
                 raise ValueError("cast inputs must come from an H3 Cast Member node.")
 
-        ref_images, ref_audios = {}, {}
-        intro, notes = [], []
-        pic = 0  # <Picture i> counter (no keyframes in this node, so 1-based from our refs)
-        aud = 0  # <Audio j> counter (no ref videos here, so voices number from 1)
-
-        for m in members:
-            views = m["images"][:max_views_per_member]
-            dropped = len(m["images"]) - len(views)
-            room = MAX_IMAGES - len(ref_images)
-            if len(views) > room:
-                dropped += len(views) - room
-                views = views[:room]
-            if not views:
-                notes.append(f"{m['name']}: no image slots left, member skipped entirely")
-                continue
-            tags = []
-            for v in views:
-                pic += 1
-                ref_images[f"ref_image_{pic}"] = v
-                tags.append(f"<Picture {pic}>")
-            line = f"{', '.join(tags)}: {m['name']}"
-            if m.get("description"):
-                line += f" -- {m['description']}"
-            if include_voices and m.get("voice") is not None:
-                if len(ref_audios) < MAX_AUDIO:
-                    aud += 1
-                    ref_audios[f"ref_audio_{aud}"] = m["voice"]
-                    line += f" <Audio {aud}> is {m['name']}'s voice."
-                else:
-                    notes.append(f"{m['name']}: voice dropped, all {MAX_AUDIO} audio slots taken")
-            intro.append(line)
-            if dropped:
-                notes.append(f"{m['name']}: {dropped} view(s) dropped (max_views_per_member / 9-slot cap)")
-
-        if scene_images is not None:
-            scene_tags = []
-            for i in range(scene_images.shape[0]):
-                if len(ref_images) >= MAX_IMAGES:
-                    notes.append(f"scene_images: {scene_images.shape[0] - i} frame(s) dropped, 9-slot cap")
-                    break
-                pic += 1
-                ref_images[f"ref_image_{pic}"] = scene_images[i:i + 1]
-                scene_tags.append(f"<Picture {pic}>")
-            if scene_tags:
-                desc = scene_description.strip() if scene_description.strip() else "the location where this scene takes place."
-                intro.append(f"{', '.join(scene_tags)}: {desc}")
+        ref_images, ref_audios, intro, notes = _build_cast_refs(
+            members, scene_images, scene_description, max_views_per_member, include_voices, audio_vae)
 
         if ref_audios and audio_vae is None:
             raise ValueError("Cast voices are connected -- plug the MiniMax H3 audio VAE into audio_vae "
@@ -447,11 +462,119 @@ class H3CastToVideo:
         return (conditioning, latent, final_prompt, report)
 
 
+class H3CastToVideoExtend:
+    """Cast members (+ scene refs) as identity/scene references for a
+    MiniMax H3 continuation, wrapping MiniMaxH3VideoExtend the same way
+    H3CastToVideo wraps MiniMaxH3ReferenceToVideo -- MiniMaxH3VideoExtend has
+    no width/height/temporal_stretch of its own (inherited from
+    context_latent), so this node doesn't expose those either."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "clip": ("CLIP",),
+                "vae": ("VAE",),
+                "context_latent": ("LATENT", {"tooltip": "AV latent output from a prior MiniMax H3 generation to continue from"}),
+                "prompt": ("STRING", {"multiline": True, "dynamicPrompts": True,
+                                      "tooltip": "Refer to characters by NAME -- the <Picture i>/<Audio j> intro lines are written for you (see final_prompt output)"}),
+                "length": ("INT", {"default": 124, "min": 5, "max": 3600, "step": 17}),
+                "max_views_per_member": ("INT", {"default": 3, "min": 1, "max": 9,
+                                                 "tooltip": "Views taken per cast member, in saved order. 9 total image slots are shared by all members + scene images."}),
+                "auto_intro": ("BOOLEAN", {"default": True,
+                                           "tooltip": "Write the '<Picture 1>, <Picture 2>: Name -- description' intro lines automatically"}),
+            },
+            "optional": {
+                "audio_vae": ("VAE",),
+                "cast_1": ("H3_CAST_MEMBER",),
+                "cast_2": ("H3_CAST_MEMBER",),
+                "cast_3": ("H3_CAST_MEMBER",),
+                "scene_images": ("IMAGE", {"tooltip": "Extra reference images of the location/scene (e.g. room renders); batch = one ref slot per frame"}),
+                "scene_description": ("STRING", {"multiline": True, "default": "",
+                                                  "tooltip": "What's actually in scene_images -- used verbatim in the intro line instead of the generic 'the location where this scene takes place.' placeholder."}),
+                "include_voices": ("BOOLEAN", {"default": True}),
+                "context_frames": ("INT", {"default": 2, "min": 1, "max": 64,
+                                           "tooltip": "Trailing latent frames of context_latent carried over as context"}),
+                "context_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "context_static_time": ("BOOLEAN", {"default": False}),
+                "pin_last_frame": ("BOOLEAN", {"default": True}),
+                "first_frame": ("IMAGE", {"tooltip": "Hard-pin this call's frame 0 (e.g. the prior clip's real last output frame) instead of pin_last_frame's decode"}),
+                "world_latent": ("LATENT",),
+                "world_frames": ("INT", {"default": 2, "min": 1, "max": 64}),
+                "world_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "world_static_time": ("BOOLEAN", {"default": False}),
+                "ref_image_size": (["match", "max"], {"default": "match"}),
+                "ref_spacing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 50.0, "step": 0.5}),
+                "ref_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "ref_decay": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "ref_ramp": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 50.0, "step": 0.5}),
+            },
+        }
+
+    RETURN_TYPES = ("CONDITIONING", "LATENT", "STRING", "STRING")
+    RETURN_NAMES = ("positive", "latent", "final_prompt", "report")
+    FUNCTION = "run"
+    CATEGORY = "MiniMax H3/cast"
+
+    def run(self, clip, vae, context_latent, prompt, length, max_views_per_member, auto_intro,
+            audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_images=None,
+            scene_description="", include_voices=True, context_frames=2, context_strength=1.0,
+            context_static_time=False, pin_last_frame=True, first_frame=None, world_latent=None,
+            world_frames=2, world_strength=1.0, world_static_time=False, ref_image_size="match",
+            ref_spacing=1.0, ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0):
+        members = [m for m in (cast_1, cast_2, cast_3) if m is not None]
+        if not members and scene_images is None:
+            raise ValueError("Connect at least one cast member or scene_images.")
+        for m in members:
+            if not isinstance(m, dict) or m.get("version") != MEMBER_VERSION:
+                raise ValueError("cast inputs must come from an H3 Cast Member node.")
+
+        ref_images, ref_audios, intro, notes = _build_cast_refs(
+            members, scene_images, scene_description, max_views_per_member, include_voices, audio_vae)
+
+        if ref_audios and audio_vae is None:
+            raise ValueError("Cast voices are connected -- plug the MiniMax H3 audio VAE into audio_vae "
+                             "(or switch include_voices off).")
+
+        final_prompt = ("\n".join(intro) + "\n\n" + prompt) if (auto_intro and intro) else prompt
+
+        import inspect
+        import comfy_extras.nodes_minimax_h3 as native
+        kwargs = dict(
+            clip=clip, vae=vae, audio_vae=audio_vae, context_latent=context_latent, prompt=final_prompt,
+            length=length, context_frames=context_frames, context_strength=context_strength,
+            context_static_time=context_static_time, pin_last_frame=pin_last_frame, first_frame=first_frame,
+            world_latent=world_latent, world_frames=world_frames, world_strength=world_strength,
+            world_static_time=world_static_time,
+            ref_image_size=ref_image_size, ref_spacing=ref_spacing, ref_strength=ref_strength,
+            ref_decay=ref_decay, ref_ramp=ref_ramp,
+            ref_images=ref_images or None, ref_audios=ref_audios or None,
+        )
+        # same graceful-degradation approach as H3CastToVideo -- stay usable
+        # on ComfyUI builds whose native node predates some knobs
+        supported = set(inspect.signature(native.MiniMaxH3VideoExtend.execute).parameters)
+        dropped = [k for k in kwargs if k not in supported]
+        for k in dropped:
+            if kwargs[k] not in (None, 1.0, 0.0, False, 2):
+                notes.append(f"{k} not supported by this ComfyUI's H3 nodes -- ignored")
+            kwargs.pop(k)
+        result = native.MiniMaxH3VideoExtend.execute(**kwargs)
+        values = getattr(result, "result", result)
+        conditioning, latent = values[0], values[1]
+
+        report = f"{len(ref_images)}/{MAX_IMAGES} image slots, {len(ref_audios)}/{MAX_AUDIO} audio slots"
+        if notes:
+            report += "\n" + "\n".join(notes)
+        return (conditioning, latent, final_prompt, report)
+
+
 NODE_CLASS_MAPPINGS = {
     "H3CastMember": H3CastMember,
     "H3CastToVideo": H3CastToVideo,
+    "H3CastToVideoExtend": H3CastToVideoExtend,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3CastMember": "H3 Cast Member (Save/Load)",
     "H3CastToVideo": "MiniMax H3 Cast to Video",
+    "H3CastToVideoExtend": "MiniMax H3 Cast to Video (Extend)",
 }
