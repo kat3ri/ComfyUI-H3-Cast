@@ -53,7 +53,7 @@ import folder_paths
 
 SCHEMA_VERSION = 1
 MEMBER_VERSION = 1
-NO_SAVED = "(no saved cast members)"
+NO_SAVED = "(none -- unused in Create mode)"
 MAX_IMAGES = 9   # H3 ref_images slot cap
 MAX_AUDIO = 3    # H3 ref_audios slot cap
 
@@ -105,7 +105,17 @@ def _records() -> list:
 
 
 def _options() -> list:
-    return [r["option"] for r in _records()] or [NO_SAVED]
+    # NO_SAVED is always first, not just a fallback for an empty list --
+    # confirmed 2026-08-11: operation="Create" doesn't read saved_member at
+    # all, but ComfyUI validates every COMBO widget's value against the
+    # *current* options list unconditionally regardless of which operation
+    # branch actually uses it. A graph built where any member existed always
+    # serializes some real member's name into saved_member; submitted against
+    # a different environment's storage (a different saved-member set),
+    # that name is no longer in the list and validation fails outright, even
+    # though Create mode never looks at it. Always offering this sentinel
+    # gives Create-mode graphs a value that's valid everywhere.
+    return [NO_SAVED] + [r["option"] for r in _records()]
 
 
 def _find(selection: str) -> dict:
