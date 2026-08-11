@@ -74,17 +74,11 @@ continuations at all.
   README for exactly what's ported vs. what's fork-only, and its
   verification status). Without either the fork or that pack, this node
   fails with a clear error naming what's missing, rather than a bare
-  `AttributeError`.
-
-### H3 Cast Encode AV (Vendored)
-
-`vae`-encodes video frames (+ optional audio) into the AV latent
-`context_latent` needs, for feeding an externally-loaded prior clip (e.g.
-`VHS_LoadVideo`) into **Cast to Video (Extend)**. Vendored from the fork's
-native `MiniMaxH3EncodeAV` node, since that one isn't part of stock/public
-support either -- unlike `MiniMaxH3VideoExtend`, this one *is* self-contained
-here (no dependent pack needed), so the continuation path's asset-loading
-half works standalone even before installing the Extend pack above.
+  `AttributeError`. That pack also provides **MiniMax H3 Encode AV**, which
+  `vae`-encodes an externally-loaded prior clip (e.g. `VHS_LoadVideo`) into
+  the `context_latent` this node needs -- it used to be vendored here, but
+  moved there since it's an extend/continuation concern, not a cast/character
+  one.
 
 ## Install
 
@@ -100,7 +94,8 @@ audio I/O is stdlib WAV. **Cast to Video (Extend)** additionally needs either
 [kat3ri/ComfyUI](https://github.com/kat3ri/ComfyUI)'s
 `feat/minimax-h3-video-extend` branch, or
 [ComfyUI-MiniMax-H3-Extend](https://github.com/kat3ri/ComfyUI-MiniMax-H3-Extend)
-installed alongside this pack — see that node's section above.
+installed alongside this pack — see that node's section above for both what
+it needs and where the AV-encode node moved to.
 
 ## Minimal wiring
 
