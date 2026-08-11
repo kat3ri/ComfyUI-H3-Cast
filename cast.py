@@ -284,6 +284,23 @@ def _build_cast_refs(members, scene_images, scene_description, max_views_per_mem
     return ref_images, ref_audios, intro, notes
 
 
+def _require_native(native_module, class_name):
+    """A missing class here means this ComfyUI's MiniMax H3 support genuinely
+    doesn't have it (confirmed 2026-08-11: MiniMaxH3VideoExtend isn't in
+    stock/public MiniMax H3 support, only kat3ri/ComfyUI's fork) -- no
+    graceful-degradation trick can substitute for a primitive that doesn't
+    exist, so fail with an actionable message instead of a bare AttributeError."""
+    cls = getattr(native_module, class_name, None)
+    if cls is None:
+        raise RuntimeError(
+            f"This ComfyUI's comfy_extras/nodes_minimax_h3.py has no {class_name} -- "
+            "it isn't part of stock/public MiniMax H3 support, only kat3ri/ComfyUI's "
+            "fork (feat/minimax-h3-video-extend branch or later). Run this node on "
+            "that fork, or on an install with an equivalent native node."
+        )
+    return cls
+
+
 def _encode_ref_audio_for_context(audio_vae, audio):
     """Vendored from the native nodes_minimax_h3.py's module-level
     _encode_ref_audio -- see H3CastEncodeAV's docstring for why."""
@@ -482,16 +499,17 @@ class H3CastToVideo:
             ref_decay=ref_decay, ref_ramp=ref_ramp,
             ref_images=ref_images or None, ref_audios=ref_audios or None,
         )
+        native_cls = _require_native(native, "MiniMaxH3ReferenceToVideo")
         # stay usable on ComfyUI builds whose native node predates some knobs
         # (e.g. temporal_stretch exists only on the kat3ri fork): drop unknown
         # kwargs rather than TypeError-ing, and say so in the report
-        supported = set(inspect.signature(native.MiniMaxH3ReferenceToVideo.execute).parameters)
+        supported = set(inspect.signature(native_cls.execute).parameters)
         dropped = [k for k in kwargs if k not in supported]
         for k in dropped:
             if kwargs[k] not in (None, 1.0, 0.0):
                 notes.append(f"{k} not supported by this ComfyUI's H3 nodes -- ignored")
             kwargs.pop(k)
-        result = native.MiniMaxH3ReferenceToVideo.execute(**kwargs)
+        result = native_cls.execute(**kwargs)
         values = getattr(result, "result", result)
         conditioning, latent = values[0], values[1]
 
@@ -589,15 +607,16 @@ class H3CastToVideoExtend:
             ref_decay=ref_decay, ref_ramp=ref_ramp,
             ref_images=ref_images or None, ref_audios=ref_audios or None,
         )
+        native_cls = _require_native(native, "MiniMaxH3VideoExtend")
         # same graceful-degradation approach as H3CastToVideo -- stay usable
         # on ComfyUI builds whose native node predates some knobs
-        supported = set(inspect.signature(native.MiniMaxH3VideoExtend.execute).parameters)
+        supported = set(inspect.signature(native_cls.execute).parameters)
         dropped = [k for k in kwargs if k not in supported]
         for k in dropped:
             if kwargs[k] not in (None, 1.0, 0.0, False, 2):
                 notes.append(f"{k} not supported by this ComfyUI's H3 nodes -- ignored")
             kwargs.pop(k)
-        result = native.MiniMaxH3VideoExtend.execute(**kwargs)
+        result = native_cls.execute(**kwargs)
         values = getattr(result, "result", result)
         conditioning, latent = values[0], values[1]
 
