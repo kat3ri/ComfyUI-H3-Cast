@@ -539,6 +539,7 @@ class H3CastToVideoExtend:
                 "context_static_time": ("BOOLEAN", {"default": False}),
                 "pin_last_frame": ("BOOLEAN", {"default": True}),
                 "first_frame": ("IMAGE", {"tooltip": "Hard-pin this call's frame 0 (e.g. the prior clip's real last output frame) instead of pin_last_frame's decode"}),
+                "last_frame": ("IMAGE", {"tooltip": "Pin this continuation segment's own final frame to an exact image, e.g. to land precisely on a known next shot/keyframe. Not supported by the fork's native MiniMaxH3VideoExtend -- silently dropped there (see report); supported when running against ComfyUI-MiniMax-H3-Extend's backport."}),
                 "world_latent": ("LATENT",),
                 "world_frames": ("INT", {"default": 2, "min": 1, "max": 64}),
                 "world_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
@@ -559,9 +560,9 @@ class H3CastToVideoExtend:
     def run(self, clip, vae, context_latent, prompt, length, max_views_per_member, auto_intro,
             audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_images=None,
             scene_description="", include_voices=True, context_frames=2, context_strength=1.0,
-            context_static_time=False, pin_last_frame=True, first_frame=None, world_latent=None,
-            world_frames=2, world_strength=1.0, world_static_time=False, ref_image_size="match",
-            ref_spacing=1.0, ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0):
+            context_static_time=False, pin_last_frame=True, first_frame=None, last_frame=None,
+            world_latent=None, world_frames=2, world_strength=1.0, world_static_time=False,
+            ref_image_size="match", ref_spacing=1.0, ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0):
         members = [m for m in (cast_1, cast_2, cast_3) if m is not None]
         if not members and scene_images is None:
             raise ValueError("Connect at least one cast member or scene_images.")
@@ -584,7 +585,7 @@ class H3CastToVideoExtend:
             clip=clip, vae=vae, audio_vae=audio_vae, context_latent=context_latent, prompt=final_prompt,
             length=length, context_frames=context_frames, context_strength=context_strength,
             context_static_time=context_static_time, pin_last_frame=pin_last_frame, first_frame=first_frame,
-            world_latent=world_latent, world_frames=world_frames, world_strength=world_strength,
+            last_frame=last_frame, world_latent=world_latent, world_frames=world_frames, world_strength=world_strength,
             world_static_time=world_static_time,
             ref_image_size=ref_image_size, ref_spacing=ref_spacing, ref_strength=ref_strength,
             ref_decay=ref_decay, ref_ramp=ref_ramp,
