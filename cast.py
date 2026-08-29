@@ -1,7 +1,7 @@
-"""H3 Cast — save/load character assets and compose them into MiniMax H3 reference
-conditioning, without the Plan v2 machinery.
+"""H3 Cast — save/load character and location assets and compose them into
+MiniMax H3 reference conditioning, without the Plan v2 machinery.
 
-Three nodes:
+Four nodes:
 
   H3CastMember       Create / Load / Update a persistent character asset: up to 9
                      view images + a voice clip + a text description, stored as a
@@ -10,12 +10,18 @@ Three nodes:
                      Reference Sheets (schema_version 1, same root), so sheets made
                      with either pack load in both.
 
-  H3CastToVideo      Take up to 3 cast members (+ optional scene images, e.g. room
-                     renders), fan every view/voice into MiniMaxH3ReferenceToVideo's
-                     native ref pathway with correct <Picture i>/<Audio j> tag
-                     numbering, auto-write the character-intro prompt prefix, and
-                     return the native conditioning + latent. The user prompt just
-                     refers to characters by name.
+  H3SceneAsset       Create / Load / Update a persistent location/background
+                     asset: up to 9 view images + a text description, stored the
+                     same way as H3CastMember but with no voice clip, under a
+                     sibling root. Added 2026-08-27.
+
+  H3CastToVideo      Take up to 3 cast members (+ an optional scene_asset and/or
+                     raw scene_images, e.g. room renders), fan every view/voice
+                     into MiniMaxH3ReferenceToVideo's native ref pathway with
+                     correct <Picture i>/<Audio j> tag numbering, auto-write the
+                     character-and-location-intro prompt prefix, and return the
+                     native conditioning + latent. The user prompt just refers to
+                     characters and locations by name.
 
   H3CastToVideoExtend  Same idea as H3CastToVideo, but for continuing a prior
                      clip: wraps MiniMaxH3VideoExtend instead of
@@ -29,8 +35,11 @@ Three nodes:
                      there, since it's an extend/continuation concern rather
                      than a cast/character one).
 
-Storage root: <comfy user dir>/default/minimax_h3/reference_sheets/
-(override with MINIMAX_H3_REFERENCE_SHEETS_DIR, same env var the Guide pack uses).
+Storage roots:
+  <comfy user dir>/default/minimax_h3/reference_sheets/   (characters; override
+    with MINIMAX_H3_REFERENCE_SHEETS_DIR, same env var the Guide pack uses)
+  <comfy user dir>/default/minimax_h3/scene_sheets/        (locations; override
+    with MINIMAX_H3_SCENE_SHEETS_DIR)
 """
 
 import hashlib
@@ -62,6 +71,13 @@ def _root() -> Path:
     return Path(folder_paths.get_user_directory()).resolve() / "default" / "minimax_h3" / "reference_sheets"
 
 
+def _scenes_root() -> Path:
+    override = os.environ.get("MINIMAX_H3_SCENE_SHEETS_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path(folder_paths.get_user_directory()).resolve() / "default" / "minimax_h3" / "scene_sheets"
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -85,8 +101,7 @@ def _read_manifest(sheet_dir: Path) -> dict:
     return m
 
 
-def _records() -> list:
-    root = _root()
+def _records(root: Path) -> list:
     if not root.is_dir():
         return []
     out = []
@@ -99,25 +114,25 @@ def _records() -> list:
     return sorted(out, key=lambda r: r["option"].casefold())
 
 
-def _options() -> list:
-    # NO_SAVED is always first, not just a fallback for an empty list --
-    # confirmed 2026-08-11: operation="Create" doesn't read saved_member at
-    # all, but ComfyUI validates every COMBO widget's value against the
-    # *current* options list unconditionally regardless of which operation
-    # branch actually uses it. A graph built where any member existed always
-    # serializes some real member's name into saved_member; submitted against
-    # a different environment's storage (a different saved-member set),
-    # that name is no longer in the list and validation fails outright, even
-    # though Create mode never looks at it. Always offering this sentinel
-    # gives Create-mode graphs a value that's valid everywhere.
-    return [NO_SAVED] + [r["option"] for r in _records()]
+def _options(root: Path, none_label: str) -> list:
+    # none_label is always first, not just a fallback for an empty list --
+    # confirmed 2026-08-11: operation="Create" doesn't read the saved-entry
+    # widget at all, but ComfyUI validates every COMBO widget's value against
+    # the *current* options list unconditionally regardless of which
+    # operation branch actually uses it. A graph built where any saved entry
+    # existed always serializes some real entry's name into that widget;
+    # submitted against a different environment's storage (a different saved
+    # set), that name is no longer in the list and validation fails outright,
+    # even though Create mode never looks at it. Always offering this
+    # sentinel gives Create-mode graphs a value that's valid everywhere.
+    return [none_label] + [r["option"] for r in _records(root)]
 
 
-def _find(selection: str) -> dict:
-    for r in _records():
+def _find(root: Path, selection: str) -> dict:
+    for r in _records(root):
         if selection in (r["option"], r["dir"].name, str(r["manifest"]["id"])):
             return r
-    raise ValueError(f"Saved cast member not found: {selection!r}")
+    raise ValueError(f"Saved entry not found: {selection!r}")
 
 
 def _write_manifest(sheet_dir: Path, manifest: dict):
@@ -209,8 +224,7 @@ def _trim_voice(audio: dict, start_s: float, dur_s: float) -> dict:
     return {"waveform": wav[..., a:b].clone(), "sample_rate": sr}
 
 
-def _member_hash():
-    root = _root()
+def _roster_hash(root: Path) -> str:
     if not root.is_dir():
         return "empty"
     h = hashlib.sha256()
@@ -220,14 +234,18 @@ def _member_hash():
     return h.hexdigest()
 
 
-def _build_cast_refs(members, scene_images, scene_description, max_views_per_member,
+def _build_cast_refs(members, scene_images, scene_description, scene_asset, max_views_per_member,
                       include_voices, audio_vae):
     """Shared by H3CastToVideo and H3CastToVideoExtend: fan cast members'
-    views/voices + scene_images into ref_image_N/ref_audio_N dicts with
-    matching <Picture i>/<Audio j> intro lines, cast members first then scene
-    (both callers' downstream ref_images ordering must match this, since the
-    intro text is generated here but the ref dict is consumed elsewhere).
-    Returns (ref_images, ref_audios, intro_lines, notes)."""
+    views/voices + scene reference images into ref_image_N/ref_audio_N dicts
+    with matching <Picture i>/<Audio j> intro lines, cast members first then
+    scene (both callers' downstream ref_images ordering must match this,
+    since the intro text is generated here but the ref dict is consumed
+    elsewhere). A connected scene_asset (from H3SceneAsset) and directly
+    connected scene_images both contribute, scene_asset's views first;
+    scene_description, if non-empty, overrides scene_asset's saved
+    description for this call only. Returns (ref_images, ref_audios,
+    intro_lines, notes)."""
 
     ref_images, ref_audios = {}, {}
     intro, notes = [], []
@@ -263,17 +281,26 @@ def _build_cast_refs(members, scene_images, scene_description, max_views_per_mem
         if dropped:
             notes.append(f"{m['name']}: {dropped} view(s) dropped (max_views_per_member / 9-slot cap)")
 
+    if scene_asset is not None and (not isinstance(scene_asset, dict) or scene_asset.get("version") != MEMBER_VERSION):
+        raise ValueError("scene_asset must come from an H3 Scene Asset node.")
+    scene_view_list = list(scene_asset["images"]) if scene_asset is not None else []
     if scene_images is not None:
+        scene_view_list.extend(scene_images[i:i + 1] for i in range(scene_images.shape[0]))
+    if scene_view_list:
         scene_tags = []
-        for i in range(scene_images.shape[0]):
+        for view in scene_view_list:
             if len(ref_images) >= MAX_IMAGES:
-                notes.append(f"scene_images: {scene_images.shape[0] - i} frame(s) dropped, 9-slot cap")
+                notes.append(f"scene: {len(scene_view_list) - len(scene_tags)} image(s) dropped, 9-slot cap")
                 break
             pic += 1
-            ref_images[f"ref_image_{pic}"] = scene_images[i:i + 1]
+            ref_images[f"ref_image_{pic}"] = view
             scene_tags.append(f"<Picture {pic}>")
         if scene_tags:
-            desc = scene_description.strip() if scene_description.strip() else "the location where this scene takes place."
+            desc = (
+                scene_description.strip() if scene_description.strip()
+                else scene_asset.get("description", "").strip() if scene_asset
+                else ""
+            ) or "the location where this scene takes place."
             intro.append(f"{', '.join(scene_tags)}: {desc}")
 
     return ref_images, ref_audios, intro, notes
@@ -306,7 +333,7 @@ class H3CastMember:
         return {
             "required": {
                 "operation": (["Load", "Create", "Update"], {"default": "Load"}),
-                "saved_member": (_options(),),
+                "saved_member": (_options(_root(), NO_SAVED),),
                 "name": ("STRING", {"default": ""}),
                 "description": ("STRING", {"multiline": True, "default": "",
                                            "tooltip": "Character description used verbatim in the auto-written prompt intro -- appearance, wardrobe, personality."}),
@@ -330,7 +357,7 @@ class H3CastMember:
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
-        return _member_hash()
+        return _roster_hash(_root())
 
     def run(self, operation, saved_member, name, description,
             image_1=None, image_2=None, image_3=None, image_4=None,
@@ -358,7 +385,7 @@ class H3CastMember:
             report = f"Created '{name.strip()}' ({len(connected)} views"
             report += ", voice)" if voice is not None else ")"
         elif operation == "Update":
-            rec = _find(saved_member)
+            rec = _find(_root(), saved_member)
             sheet_dir, manifest = rec["dir"], rec["manifest"]
             if not confirm_update:
                 raise ValueError("Update is a write -- switch confirm_update on to append the connected media.")
@@ -379,7 +406,7 @@ class H3CastMember:
             report = f"Updated '{manifest['name']}' (+{len(connected)} views" + \
                      (", +voice)" if voice is not None else ")")
         else:  # Load
-            rec = _find(saved_member)
+            rec = _find(_root(), saved_member)
             sheet_dir, manifest = rec["dir"], rec["manifest"]
             report = f"Loaded '{manifest['name']}'"
 
@@ -410,6 +437,103 @@ class H3CastMember:
         return (member, preview, report)
 
 
+class H3SceneAsset:
+    """Create/Load/Update one persistent location/background: up to 4 view
+    images + a text description, stored the same way H3CastMember stores
+    characters (manifest.json + images/) but under a sibling root and with no
+    voice clip. Plug the loaded scene_asset into H3CastToVideo /
+    H3CastToVideoExtend's scene_asset input to reuse a saved location instead
+    of reconnecting raw scene_images + scene_description each time; both can
+    still be connected together, in which case they combine."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "operation": (["Load", "Create", "Update"], {"default": "Load"}),
+                "saved_scene": (_options(_scenes_root(), NO_SAVED),),
+                "name": ("STRING", {"default": ""}),
+                "description": ("STRING", {"multiline": True, "default": "",
+                                           "tooltip": "Location description used verbatim in the auto-written prompt intro -- setting, mood, key details."}),
+            },
+            "optional": {
+                "image_1": ("IMAGE",), "image_2": ("IMAGE",),
+                "image_3": ("IMAGE",), "image_4": ("IMAGE",),
+                "confirm_update": ("BOOLEAN", {"default": False,
+                                               "tooltip": "Safety latch: Update appends connected images to the saved location only when this is on"}),
+            },
+        }
+
+    RETURN_TYPES = ("H3_SCENE_ASSET", "IMAGE", "STRING")
+    RETURN_NAMES = ("scene_asset", "views", "report")
+    FUNCTION = "run"
+    CATEGORY = "MiniMax H3/cast"
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return _roster_hash(_scenes_root())
+
+    def run(self, operation, saved_scene, name, description,
+            image_1=None, image_2=None, image_3=None, image_4=None,
+            confirm_update=False):
+        connected = [i for i in (image_1, image_2, image_3, image_4) if i is not None]
+        root = _scenes_root()
+
+        if operation == "Create":
+            if not name.strip():
+                raise ValueError("Create needs a location name.")
+            if not connected:
+                raise ValueError("Create needs at least one view image connected.")
+            scene_id = str(uuid.uuid4())
+            sheet_dir = root / f"{_slug(name)}--{scene_id[:8]}"
+            sheet_dir.mkdir(parents=True, exist_ok=False)
+            assets = [_save_image(sheet_dir, img, i + 1) for i, img in enumerate(connected)]
+            _write_manifest(sheet_dir, {
+                "schema_version": SCHEMA_VERSION, "id": scene_id, "name": name.strip(),
+                "description": description.strip(), "tags": [], "assets": assets,
+            })
+            manifest = _read_manifest(sheet_dir)
+            report = f"Created '{name.strip()}' ({len(connected)} views)"
+        elif operation == "Update":
+            rec = _find(root, saved_scene)
+            sheet_dir, manifest = rec["dir"], rec["manifest"]
+            if not confirm_update:
+                raise ValueError("Update is a write -- switch confirm_update on to append the connected images.")
+            imgs_have = sum(1 for a in manifest["assets"] if a["kind"] == "image")
+            if imgs_have + len(connected) > MAX_IMAGES:
+                raise ValueError(f"Location already has {imgs_have} views; cap is {MAX_IMAGES}.")
+            for i, img in enumerate(connected):
+                manifest["assets"].append(_save_image(sheet_dir, img, imgs_have + i + 1))
+            if description.strip():
+                manifest["description"] = description.strip()
+            _write_manifest(sheet_dir, manifest)
+            report = f"Updated '{manifest['name']}' (+{len(connected)} views)"
+        else:  # Load
+            rec = _find(root, saved_scene)
+            sheet_dir, manifest = rec["dir"], rec["manifest"]
+            report = f"Loaded '{manifest['name']}'"
+
+        images = []
+        for a in manifest["assets"]:
+            if a["kind"] == "image" and len(images) < MAX_IMAGES:
+                images.append(_load_image(sheet_dir / a["file"]))
+        if not images:
+            raise ValueError(f"'{manifest['name']}' has no view images on disk.")
+
+        scene = {"version": MEMBER_VERSION, "name": manifest["name"],
+                 "description": manifest.get("description", ""), "images": images}
+
+        # preview batch: resize everything to the first view's canvas
+        h, w = images[0].shape[1], images[0].shape[2]
+        preview = torch.cat([
+            img if (img.shape[1], img.shape[2]) == (h, w)
+            else comfy.utils.common_upscale(img.movedim(-1, 1), w, h, "lanczos", "center").movedim(1, -1)
+            for img in images
+        ])
+        report += f" -- {len(images)} views"
+        return (scene, preview, report)
+
+
 class H3CastToVideo:
     """Compose cast members (+ scene refs) into native MiniMax H3 ref conditioning."""
 
@@ -434,9 +558,10 @@ class H3CastToVideo:
                 "cast_1": ("H3_CAST_MEMBER",),
                 "cast_2": ("H3_CAST_MEMBER",),
                 "cast_3": ("H3_CAST_MEMBER",),
-                "scene_images": ("IMAGE", {"tooltip": "Extra reference images of the location/scene (e.g. room renders); batch = one ref slot per frame"}),
+                "scene_asset": ("H3_SCENE_ASSET", {"tooltip": "A saved location/background from H3 Scene Asset. Combines with scene_images if both are connected."}),
+                "scene_images": ("IMAGE", {"tooltip": "Extra reference images of the location/scene (e.g. room renders); batch = one ref slot per frame. Combines with scene_asset if both are connected."}),
                 "scene_description": ("STRING", {"multiline": True, "default": "",
-                                                  "tooltip": "What's actually in scene_images -- used verbatim in the intro line instead of the generic 'the location where this scene takes place.' placeholder. Concrete detail here (like Plan v2's Image Reference description) is what actually anchors the model to the background; leave blank only if you want the old generic behavior."}),
+                                                  "tooltip": "What's actually in the scene -- used verbatim in the intro line instead of scene_asset's saved description or the generic 'the location where this scene takes place.' placeholder. Concrete detail here (like Plan v2's Image Reference description) is what actually anchors the model to the background; leave blank to use scene_asset's saved description, if any."}),
                 "include_voices": ("BOOLEAN", {"default": True}),
                 "ref_image_size": (["match", "max"], {"default": "match"}),
                 "ref_spacing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 50.0, "step": 0.5}),
@@ -463,7 +588,7 @@ class H3CastToVideo:
     CATEGORY = "MiniMax H3/cast"
 
     def run(self, clip, vae, prompt, width, height, length, max_views_per_member, auto_intro,
-            audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_images=None,
+            audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_asset=None, scene_images=None,
             scene_description="", include_voices=True, ref_image_size="match", ref_spacing=1.0,
             ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0, temporal_stretch=1.0,
             first_frame=None, last_frame=None, world_latent=None, world_frames=2,
@@ -477,7 +602,7 @@ class H3CastToVideo:
                 raise ValueError("cast inputs must come from an H3 Cast Member node.")
 
         ref_images, ref_audios, intro, notes = _build_cast_refs(
-            members, scene_images, scene_description, max_views_per_member, include_voices, audio_vae)
+            members, scene_images, scene_description, scene_asset, max_views_per_member, include_voices, audio_vae)
 
         if ref_audios and audio_vae is None:
             raise ValueError("Cast voices are connected -- plug the MiniMax H3 audio VAE into audio_vae "
@@ -568,9 +693,10 @@ class H3CastToVideoExtend:
                 "cast_1": ("H3_CAST_MEMBER",),
                 "cast_2": ("H3_CAST_MEMBER",),
                 "cast_3": ("H3_CAST_MEMBER",),
-                "scene_images": ("IMAGE", {"tooltip": "Extra reference images of the location/scene (e.g. room renders); batch = one ref slot per frame"}),
+                "scene_asset": ("H3_SCENE_ASSET", {"tooltip": "A saved location/background from H3 Scene Asset. Combines with scene_images if both are connected."}),
+                "scene_images": ("IMAGE", {"tooltip": "Extra reference images of the location/scene (e.g. room renders); batch = one ref slot per frame. Combines with scene_asset if both are connected."}),
                 "scene_description": ("STRING", {"multiline": True, "default": "",
-                                                  "tooltip": "What's actually in scene_images -- used verbatim in the intro line instead of the generic 'the location where this scene takes place.' placeholder."}),
+                                                  "tooltip": "What's actually in the scene -- used verbatim in the intro line instead of scene_asset's saved description or the generic 'the location where this scene takes place.' placeholder. Leave blank to use scene_asset's saved description, if any."}),
                 "include_voices": ("BOOLEAN", {"default": True}),
                 "context_frames": ("INT", {"default": 2, "min": 1, "max": 64,
                                            "tooltip": "Trailing latent frames of context_latent carried over as context"}),
@@ -601,7 +727,7 @@ class H3CastToVideoExtend:
     CATEGORY = "MiniMax H3/cast"
 
     def run(self, clip, vae, context_latent, prompt, length, max_views_per_member, auto_intro,
-            audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_images=None,
+            audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_asset=None, scene_images=None,
             scene_description="", include_voices=True, context_frames=2, context_strength=1.0,
             context_static_time=False, pin_last_frame=True, first_frame=None, last_frame=None,
             world_latent=None, world_frames=2, world_strength=1.0, world_static_time=False,
@@ -615,7 +741,7 @@ class H3CastToVideoExtend:
                 raise ValueError("cast inputs must come from an H3 Cast Member node.")
 
         ref_images, ref_audios, intro, notes = _build_cast_refs(
-            members, scene_images, scene_description, max_views_per_member, include_voices, audio_vae)
+            members, scene_images, scene_description, scene_asset, max_views_per_member, include_voices, audio_vae)
 
         if ref_audios and audio_vae is None:
             raise ValueError("Cast voices are connected -- plug the MiniMax H3 audio VAE into audio_vae "
@@ -674,11 +800,13 @@ class H3CastToVideoExtend:
 
 NODE_CLASS_MAPPINGS = {
     "H3CastMember": H3CastMember,
+    "H3SceneAsset": H3SceneAsset,
     "H3CastToVideo": H3CastToVideo,
     "H3CastToVideoExtend": H3CastToVideoExtend,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3CastMember": "H3 Cast Member (Save/Load)",
+    "H3SceneAsset": "H3 Scene Asset (Save/Load)",
     "H3CastToVideo": "MiniMax H3 Cast to Video",
     "H3CastToVideoExtend": "MiniMax H3 Cast to Video (Extend)",
 }

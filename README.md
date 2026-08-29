@@ -1,11 +1,12 @@
 # ComfyUI-H3-Cast
 
-Persistent **character assets** for MiniMax H3 in ComfyUI: save a character once
-(view images + a voice clip + a description), then compose up to three of them —
-plus scene reference images — straight into H3's native multi-reference pathway,
-prompting by **name** instead of hand-numbering `<Picture i>` / `<Audio j>` tags.
+Persistent **character and location assets** for MiniMax H3 in ComfyUI: save a
+character once (view images + a voice clip + a description) and a location once
+(view images + a description), then compose up to three characters and a
+location straight into H3's native multi-reference pathway, prompting by
+**name** instead of hand-numbering `<Picture i>` / `<Audio j>` tags.
 
-Two nodes, no new conditioning mechanisms — everything runs through the stock
+Four nodes, no new conditioning mechanisms — everything runs through the stock
 `MiniMaxH3ReferenceToVideo` node under the hood, so every native knob and fix
 keeps working.
 
@@ -29,17 +30,37 @@ override the root with `MINIMAX_H3_REFERENCE_SHEETS_DIR`) containing
 `manifest.json` + `images/*.png` + `audio/*.wav`. Nothing is hidden in the
 workflow file; assets survive restarts, reinstalls, and graph changes.
 
+### H3 Scene Asset (Save/Load)
+
+Create / load / update one location or background as an on-disk asset — the
+same idea as **H3 Cast Member**, but for places instead of people: no voice
+clip, and a description meant for setting/mood/key details instead of
+appearance.
+
+- **Create**: connect 1–4 view images, a name and a description → saved
+  permanently.
+- **Load**: pick any saved location from the dropdown. Outputs the scene-asset
+  bundle, a preview batch of all saved views, and a report.
+- **Update**: append more views to an existing location — gated behind
+  `confirm_update` the same way H3 Cast Member is.
+
+Storage is a plain folder per location
+(`<comfy user dir>/default/minimax_h3/scene_sheets/<name>--<id>/` — override
+the root with `MINIMAX_H3_SCENE_SHEETS_DIR`) containing `manifest.json` +
+`images/*.png`, a sibling of the character-sheet root above.
+
 ### MiniMax H3 Cast to Video
 
 Compose the cast into one generation:
 
-- Up to 3 cast members (`cast_1..3`) + an optional `scene_images` batch (e.g.
-  renders of a location — one reference slot per frame).
+- Up to 3 cast members (`cast_1..3`) + an optional saved `scene_asset` and/or
+  a raw `scene_images` batch (e.g. renders of a location — one reference slot
+  per frame; both combine if connected together).
 - Fans all views into H3's 9 `ref_image` slots and voices into its 3
   `ref_audio` slots, writing the intro lines for you with correct tag
   numbering: `<Picture 1>, <Picture 2>: Maya — description. <Audio 1> is
   Maya's voice.`
-- Your prompt just refers to characters by name.
+- Your prompt just refers to characters and locations by name.
 - Passes through the native reference knobs (`ref_spacing`, `ref_strength`,
   `ref_decay`, `ref_ramp`, `ref_image_size`, and `temporal_stretch` where the
   installed H3 nodes support it — silently skipped otherwise).
@@ -47,9 +68,9 @@ Compose the cast into one generation:
   the native node), plus `final_prompt` (the exact text that was sent, so
   nothing is a black box) and a slot-usage `report`.
 
-Slot budgeting: 9 image slots are shared by all members and scene images
-(`max_views_per_member` controls the split); anything dropped is listed in the
-report rather than silently ignored.
+Slot budgeting: 9 image slots are shared by all members, `scene_asset`, and
+`scene_images` (`max_views_per_member` controls the members' split); anything
+dropped is listed in the report rather than silently ignored.
 
 ### MiniMax H3 Cast to Video (Extend)
 
@@ -60,8 +81,8 @@ raw `ref_images` directly rather than doing a fresh generation, so
 `MiniMaxH3ReferenceToVideo`-based `H3CastToVideo` doesn't apply to
 continuations at all.
 
-- Same cast-member / `scene_images` / `scene_description` composition as
-  above, plus the continuation-specific inputs (`context_latent`,
+- Same cast-member / `scene_asset` / `scene_images` / `scene_description`
+  composition as above, plus the continuation-specific inputs (`context_latent`,
   `context_frames`, `pin_last_frame`, `first_frame`, etc.) mirroring
   `MiniMaxH3VideoExtend`'s own.
 - **Dependent pack**: `MiniMaxH3VideoExtend` isn't part of stock/public
