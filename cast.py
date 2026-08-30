@@ -568,7 +568,17 @@ class H3CastToVideo:
                 "ref_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "ref_decay": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "ref_ramp": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 50.0, "step": 0.5}),
+                "guide_video": ("IMAGE", {"tooltip": "Control/guide video as an IMAGE batch at 24 fps (e.g. a Blender render of the camera move). Needs >=5 frames; trimmed to the 17k+5 grid and to `length`, and resized to the nearest valid canvas. Rides the native ref_video_1 slot."}),
+                "guide_video_audio": ("AUDIO", {"tooltip": "Soundtrack belonging to guide_video. Requires audio_vae."}),
+                "guide_strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 1.0, "step": 0.01,
+                                            "tooltip": "Adherence for guide_video only, separate from ref_strength (which keeps covering the cast reference images). Lower = the camera move survives but the model is freer frame to frame, without loosening identity. -1 follows ref_strength."}),
                 "temporal_stretch": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 100.0, "step": 0.5}),
+                "first_frame": ("IMAGE", {"tooltip": "Pin the opening frame. Start a shot from a known image instead of chaining an extend to reach it."}),
+                "last_frame": ("IMAGE", {"tooltip": "Pin the closing frame, so the next shot can start where this one lands without an extend in between."}),
+                "world_latent": ("LATENT", {"tooltip": "Scene/world latent carried as persistent context (same input as MiniMaxH3ReferenceToVideo). Holds the location steady across shots without extending from the previous clip."}),
+                "world_frames": ("INT", {"default": 2, "min": 1, "max": 64, "tooltip": "How many latent frames of world_latent to attend to."}),
+                "world_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "world_static_time": ("BOOLEAN", {"default": True, "tooltip": "Hold the world rows at a fixed time coordinate so they read as scene, not motion."}),
             },
         }
 
@@ -580,10 +590,13 @@ class H3CastToVideo:
     def run(self, clip, vae, prompt, width, height, length, max_views_per_member, auto_intro,
             audio_vae=None, cast_1=None, cast_2=None, cast_3=None, scene_asset=None, scene_images=None,
             scene_description="", include_voices=True, ref_image_size="match", ref_spacing=1.0,
-            ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0, temporal_stretch=1.0):
+            ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0, temporal_stretch=1.0,
+            first_frame=None, last_frame=None, world_latent=None, world_frames=2,
+            world_strength=1.0, world_static_time=True, guide_video=None, guide_video_audio=None,
+            guide_strength=-1.0):
         members = [m for m in (cast_1, cast_2, cast_3) if m is not None]
-        if not members and scene_images is None and scene_asset is None:
-            raise ValueError("Connect at least one cast member, scene_asset, or scene_images.")
+        if not members and scene_images is None and guide_video is None:
+            raise ValueError("Connect at least one cast member, scene_images, or guide_video.")
         for m in members:
             if not isinstance(m, dict) or m.get("version") != MEMBER_VERSION:
                 raise ValueError("cast inputs must come from an H3 Cast Member node.")
@@ -597,6 +610,22 @@ class H3CastToVideo:
 
         final_prompt = ("\n".join(intro) + "\n\n" + prompt) if (auto_intro and intro) else prompt
 
+        # native ref_videos/ref_video_audios are Autogrow dicts keyed
+        # ref_video_N / ref_video_audio_N, paired by index (nodes_minimax_h3.py:319-323)
+        ref_videos, ref_video_audios = {}, {}
+        if guide_video is not None:
+            if guide_video.shape[0] < 5:
+                raise ValueError(f"guide_video has {guide_video.shape[0]} frames; "
+                                 "MiniMax H3 reference videos need at least 5 (~0.2s at 24 fps).")
+            ref_videos["ref_video_1"] = guide_video
+            if guide_video_audio is not None:
+                if audio_vae is None:
+                    raise ValueError("guide_video_audio is connected -- plug the MiniMax H3 audio "
+                                     "VAE into audio_vae (or leave guide_video_audio empty).")
+                ref_video_audios["ref_video_audio_1"] = guide_video_audio
+        elif guide_video_audio is not None:
+            raise ValueError("guide_video_audio is connected without guide_video.")
+
         import inspect
         import comfy_extras.nodes_minimax_h3 as native
         kwargs = dict(
@@ -606,6 +635,11 @@ class H3CastToVideo:
             ref_image_size=ref_image_size, ref_spacing=ref_spacing, ref_strength=ref_strength,
             ref_decay=ref_decay, ref_ramp=ref_ramp,
             ref_images=ref_images or None, ref_audios=ref_audios or None,
+            ref_videos=ref_videos or None, ref_video_audios=ref_video_audios or None,
+            ref_video_strength=guide_strength,
+            first_frame=first_frame, last_frame=last_frame,
+            world_latent=world_latent, world_frames=world_frames,
+            world_strength=world_strength, world_static_time=world_static_time,
         )
         native_cls = _require_native(native, "MiniMaxH3ReferenceToVideo")
         # stay usable on ComfyUI builds whose native node predates some knobs
@@ -614,7 +648,7 @@ class H3CastToVideo:
         supported = set(inspect.signature(native_cls.execute).parameters)
         dropped = [k for k in kwargs if k not in supported]
         for k in dropped:
-            if kwargs[k] not in (None, 1.0, 0.0):
+            if kwargs[k] not in (None, 1.0, 0.0, -1.0, True, 2):
                 notes.append(f"{k} not supported by this ComfyUI's H3 nodes -- ignored")
             kwargs.pop(k)
         result = native_cls.execute(**kwargs)
@@ -622,6 +656,11 @@ class H3CastToVideo:
         conditioning, latent = values[0], values[1]
 
         report = f"{len(ref_images)}/{MAX_IMAGES} image slots, {len(ref_audios)}/{MAX_AUDIO} audio slots"
+        pinned = [n for n, v in (("first_frame", first_frame), ("last_frame", last_frame),
+                                 ("world_latent", world_latent),
+                                 ("guide_video", guide_video)) if v is not None]
+        if pinned:
+            report += " | " + ", ".join(pinned)
         if notes:
             report += "\n" + "\n".join(notes)
         return (conditioning, latent, final_prompt, report)
@@ -674,6 +713,10 @@ class H3CastToVideoExtend:
                 "ref_spacing": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 50.0, "step": 0.5}),
                 "ref_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "ref_decay": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "guide_video": ("IMAGE", {"tooltip": "Control/guide video as an IMAGE batch at 24 fps (e.g. a Blender render of the camera move). Needs >=5 frames; trimmed to the 17k+5 grid and to `length`, and resized to the nearest valid canvas. Rides the native ref_video_1 slot."}),
+                "guide_video_audio": ("AUDIO", {"tooltip": "Soundtrack belonging to guide_video. Requires audio_vae."}),
+                "guide_strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 1.0, "step": 0.01,
+                                            "tooltip": "Adherence for guide_video only, separate from ref_strength (which keeps covering the cast reference images). Lower = the camera move survives but the model is freer frame to frame, without loosening identity. -1 follows ref_strength."}),
                 "ref_ramp": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 50.0, "step": 0.5}),
             },
         }
@@ -688,10 +731,11 @@ class H3CastToVideoExtend:
             scene_description="", include_voices=True, context_frames=2, context_strength=1.0,
             context_static_time=False, pin_last_frame=True, first_frame=None, last_frame=None,
             world_latent=None, world_frames=2, world_strength=1.0, world_static_time=False,
-            ref_image_size="match", ref_spacing=1.0, ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0):
+            ref_image_size="match", ref_spacing=1.0, ref_strength=1.0, ref_decay=0.0, ref_ramp=0.0,
+            guide_video=None, guide_video_audio=None, guide_strength=-1.0):
         members = [m for m in (cast_1, cast_2, cast_3) if m is not None]
-        if not members and scene_images is None and scene_asset is None:
-            raise ValueError("Connect at least one cast member, scene_asset, or scene_images.")
+        if not members and scene_images is None and guide_video is None:
+            raise ValueError("Connect at least one cast member, scene_images, or guide_video.")
         for m in members:
             if not isinstance(m, dict) or m.get("version") != MEMBER_VERSION:
                 raise ValueError("cast inputs must come from an H3 Cast Member node.")
@@ -705,6 +749,22 @@ class H3CastToVideoExtend:
 
         final_prompt = ("\n".join(intro) + "\n\n" + prompt) if (auto_intro and intro) else prompt
 
+        # native ref_videos/ref_video_audios are Autogrow dicts keyed
+        # ref_video_N / ref_video_audio_N, paired by index (nodes_minimax_h3.py:319-323)
+        ref_videos, ref_video_audios = {}, {}
+        if guide_video is not None:
+            if guide_video.shape[0] < 5:
+                raise ValueError(f"guide_video has {guide_video.shape[0]} frames; "
+                                 "MiniMax H3 reference videos need at least 5 (~0.2s at 24 fps).")
+            ref_videos["ref_video_1"] = guide_video
+            if guide_video_audio is not None:
+                if audio_vae is None:
+                    raise ValueError("guide_video_audio is connected -- plug the MiniMax H3 audio "
+                                     "VAE into audio_vae (or leave guide_video_audio empty).")
+                ref_video_audios["ref_video_audio_1"] = guide_video_audio
+        elif guide_video_audio is not None:
+            raise ValueError("guide_video_audio is connected without guide_video.")
+
         import inspect
         import comfy_extras.nodes_minimax_h3 as native
         kwargs = dict(
@@ -716,6 +776,8 @@ class H3CastToVideoExtend:
             ref_image_size=ref_image_size, ref_spacing=ref_spacing, ref_strength=ref_strength,
             ref_decay=ref_decay, ref_ramp=ref_ramp,
             ref_images=ref_images or None, ref_audios=ref_audios or None,
+            ref_videos=ref_videos or None, ref_video_audios=ref_video_audios or None,
+            ref_video_strength=guide_strength,
         )
         native_cls = _require_native(native, "MiniMaxH3VideoExtend")
         # same graceful-degradation approach as H3CastToVideo -- stay usable
@@ -723,7 +785,7 @@ class H3CastToVideoExtend:
         supported = set(inspect.signature(native_cls.execute).parameters)
         dropped = [k for k in kwargs if k not in supported]
         for k in dropped:
-            if kwargs[k] not in (None, 1.0, 0.0, False, 2):
+            if kwargs[k] not in (None, 1.0, 0.0, -1.0, False, 2):
                 notes.append(f"{k} not supported by this ComfyUI's H3 nodes -- ignored")
             kwargs.pop(k)
         result = native_cls.execute(**kwargs)
